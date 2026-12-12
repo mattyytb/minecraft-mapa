@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Živá mapa hráčů</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --sea: #0e1c2b; --ink: #e6eef5; --line: #1f3a52; --line-strong: #2f5878;
+    --amber: #ffb02e; --panel: #12263a; --muted: #8aa4bb; --ok: #5fd39a; --bad: #ff6b5e;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; background: var(--sea); color: var(--ink); font-family: 'Bricolage Grotesque', system-ui, sans-serif; }
+  aside { width: 280px; flex: none; background: var(--panel); border-right: 1px solid var(--line-strong); display: flex; flex-direction: column; }
+  aside header { padding: 18px 18px 12px; }
+  h1 { font-size: 1.25rem; margin: 0 0 6px; }
+  #status { font-size: .85rem; color: var(--muted); }
+  #status::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); margin-right: 6px; }
+  #status.ok::before { background: var(--ok); }
+  .tabs { display: flex; gap: 6px; padding: 0 18px 12px; }
+  .tabs button { flex: 1; padding: 7px 4px; background: transparent; color: var(--muted); border: 1px solid var(--line-strong); border-radius: 6px; font: inherit; font-size: .85rem; cursor: pointer; }
+  .tabs button[aria-pressed="true"] { background: var(--amber); border-color: var(--amber); color: #1a1200; font-weight: 700; }
+  .tabs button:focus-visible, .player:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  #list { list-style: none; margin: 0; padding: 0 10px 10px; overflow-y: auto; flex: 1; }
+  .player { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .player:hover { background: var(--line); }
+  .player img { width: 28px; height: 28px; border-radius: 4px; image-rendering: pixelated; }
+  .player small { display: block; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .empty { padding: 14px 10px; color: var(--muted); font-size: .9rem; }
+  #map { flex: 1; background: var(--sea); }
+  .leaflet-container { font-family: inherit; }
+  .pin { display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -50%); width: max-content; }
+  .pin img { width: 26px; height: 26px; border: 2px solid var(--amber); border-radius: 5px; image-rendering: pixelated; background: #000; }
+  .pin span { margin-top: 2px; padding: 1px 6px; border-radius: 4px; background: rgba(14,28,43,.85); color: var(--ink); font-size: 12px; white-space: nowrap; }
+  #coords { position: absolute; right: 12px; bottom: 12px; z-index: 1000; padding: 4px 10px; border-radius: 6px; background: rgba(14,28,43,.85); font-variant-numeric: tabular-nums; font-size: .85rem; }
+  @media (max-width: 700px) { body { flex-direction: column-reverse; } aside { width: 100%; height: 38%; border-right: 0; border-top: 1px solid var(--line-strong); } }
+</style>
+</head>
+<body>
+<aside>
+  <header><h1>Hráči na mapě</h1><div id="status">Připojuji…</div></header>
+  <div class="tabs" id="tabs">
+    <button data-dim="minecraft:overworld" aria-pressed="true">Svět</button>
+    <button data-dim="minecraft:the_nether" aria-pressed="false">Nether</button>
+    <button data-dim="minecraft:the_end" aria-pressed="false">End</button>
+  </div>
+  <ul id="list"></ul>
+</aside>
+<div id="map"></div>
+<div id="coords">X: – Z: –</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// ====== NASTAVENÍ ======
+const CONFIG = {
+  API_URL: 'http://localhost:8123/api/players', // adresa tvého serveru s modem (viz poznámka o HTTPS)
+  REFRESH_MS: 1000,
+  // Volitelně: obrázek mapy světa (např. render z uNmINeD). Souřadnice rohů v blocích.
+  MAP_IMAGE: null // např. { url: 'world.png', x1: -2000, z1: -2000, x2: 2000, z2: 2000 }
+};
+// =======================
+
+const map = L.map('map', { crs: L.CRS.Simple, minZoom: -5, maxZoom: 3, zoomSnap: 0.5, attributionControl: false });
+map.setView([0, 0], 0);
+// Minecraft: X = doprava, Z = dolů (jih). V Leafletu lat = -Z, lng = X.
+const ll = (x, z) => [-z, x];
+
+if (CONFIG.MAP_IMAGE) {
+  const m = CONFIG.MAP_IMAGE;
+  L.imageOverlay(m.url, [ll(m.x1, m.z2), ll(m.x2, m.z1)]).addTo(map);
+}
+
+// Mřížka po blocích, hustota se přizpůsobuje přiblížení
+const Grid = L.GridLayer.extend({
+  createTile(c) {
+    const t = document.createElement('canvas'); t.width = t.height = 256;
+    const g = t.getContext('2d'), ppb = Math.pow(2, c.z);
+    let step = 16; while (step * ppb < 48) step *= 2;
+    const x0 = c.x * 256 / ppb, z0 = c.y * 256 / ppb, span = 256 / ppb;
+    g.font = '10px sans-serif';
+    for (let x = Math.ceil(x0 / step) * step; x < x0 + span; x += step) {
+      const px = (x - x0) * ppb; g.strokeStyle = x === 0 ? '#ffb02e' : '#1f3a52';
+      g.beginPath(); g.moveTo(px, 0); g.lineTo(px, 256); g.stroke();
+      g.fillStyle = '#5b7b96'; g.fillText(x, px + 3, 11);
+    }
+    for (let z = Math.ceil(z0 / step) * step; z < z0 + span; z += step) {
+      const py = (z - z0) * ppb; g.strokeStyle = z === 0 ? '#ffb02e' : '#1f3a52';
+      g.beginPath(); g.moveTo(0, py); g.lineTo(256, py); g.stroke();
+      g.fillStyle = '#5b7b96'; g.fillText(z, 3, py - 3);
+    }
+    return t;
+  }
+});
+new Grid({ tileSize: 256 }).addTo(map);
+
+map.on('mousemove', e => {
+  document.getElementById('coords').textContent = `X: ${Math.round(e.latlng.lng)}  Z: ${Math.round(-e.latlng.lat)}`;
+});
+
+const markers = {};
+let dim = 'minecraft:overworld', players = [];
+const status = document.getElementById('status'), list = document.getElementById('list');
+
+const avatar = n => `https://mc-heads.net/avatar/${encodeURIComponent(n)}/48`;
+
+function render() {
+  const visible = players.filter(p => p.dim === dim), names = new Set(visible.map(p => p.name));
+  for (const n of Object.keys(markers)) if (!names.has(n)) { map.removeLayer(markers[n]); delete markers[n]; }
+  for (const p of visible) {
+    if (markers[p.name]) markers[p.name].setLatLng(ll(p.x, p.z));
+    else markers[p.name] = L.marker(ll(p.x, p.z), { icon: L.divIcon({
+      className: '', iconSize: [0, 0],
+      html: `<div class="pin"><img src="${avatar(p.name)}" alt=""><span>${p.name.replace(/[<>&]/g, '')}</span></div>`
+    }) }).addTo(map);
+  }
+  list.innerHTML = visible.length ? '' : '<li class="empty">V téhle dimenzi teď nikdo není.</li>';
+  for (const p of visible) {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.className = 'player';
+    b.innerHTML = `<img src="${avatar(p.name)}" alt=""><div>${p.name.replace(/[<>&]/g, '')}<small>${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)}</small></div>`;
+    b.onclick = () => map.setView(ll(p.x, p.z), Math.max(map.getZoom(), 0));
+    li.appendChild(b); list.appendChild(li);
+  }
+}
+
+async function refresh() {
+  try {
+    players = await (await fetch(CONFIG.API_URL, { cache: 'no-store' })).json();
+    status.textContent = `Online: ${players.length}`; status.className = 'ok';
+    render();
+  } catch (e) {
+    status.textContent = 'Server nedostupný'; status.className = '';
+  }
+}
+
+document.getElementById('tabs').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  dim = b.dataset.dim;
+  document.querySelectorAll('#tabs button').forEach(x => x.setAttribute('aria-pressed', x === b));
+  render();
+});
+
+refresh(); setInterval(refresh, CONFIG.REFRESH_MS);
+</script>
+</body>
+</html>
