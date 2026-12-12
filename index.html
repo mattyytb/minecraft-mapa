@@ -32,6 +32,7 @@
   .empty { padding: 14px 10px; color: var(--muted); font-size: .9rem; }
   #map { flex: 1; background: var(--sea); }
   .leaflet-container { font-family: inherit; }
+  .leaflet-image-layer { image-rendering: pixelated; }
   .pin { display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -50%); width: max-content; }
   .pin img { width: 26px; height: 26px; border: 2px solid var(--amber); border-radius: 5px; image-rendering: pixelated; background: #000; }
   .pin span { margin-top: 2px; padding: 1px 6px; border-radius: 4px; background: rgba(14,28,43,.85); color: var(--ink); font-size: 12px; white-space: nowrap; }
@@ -76,28 +77,26 @@ if (CONFIG.MAP_IMAGE) {
   L.imageOverlay(m.url, [ll(m.x1, m.z2), ll(m.x2, m.z1)]).addTo(map);
 }
 
-// Mřížka po blocích, hustota se přizpůsobuje přiblížení
+// Mřížka po blocích nad terénem (jemná, bez popisků; souřadnice ukazuje kurzor)
+map.createPane('grid'); map.getPane('grid').style.zIndex = 450; map.getPane('grid').style.pointerEvents = 'none';
 const Grid = L.GridLayer.extend({
   createTile(c) {
     const t = document.createElement('canvas'); t.width = t.height = 256;
     const g = t.getContext('2d'), ppb = Math.pow(2, c.z);
     let step = 16; while (step * ppb < 48) step *= 2;
     const x0 = c.x * 256 / ppb, z0 = c.y * 256 / ppb, span = 256 / ppb;
-    g.font = '10px sans-serif';
     for (let x = Math.ceil(x0 / step) * step; x < x0 + span; x += step) {
-      const px = (x - x0) * ppb; g.strokeStyle = x === 0 ? '#ffb02e' : '#1f3a52';
+      const px = (x - x0) * ppb; g.strokeStyle = x === 0 ? 'rgba(255,176,46,.8)' : 'rgba(255,255,255,.10)';
       g.beginPath(); g.moveTo(px, 0); g.lineTo(px, 256); g.stroke();
-      g.fillStyle = '#5b7b96'; g.fillText(x, px + 3, 11);
     }
     for (let z = Math.ceil(z0 / step) * step; z < z0 + span; z += step) {
-      const py = (z - z0) * ppb; g.strokeStyle = z === 0 ? '#ffb02e' : '#1f3a52';
+      const py = (z - z0) * ppb; g.strokeStyle = z === 0 ? 'rgba(255,176,46,.8)' : 'rgba(255,255,255,.10)';
       g.beginPath(); g.moveTo(0, py); g.lineTo(256, py); g.stroke();
-      g.fillStyle = '#5b7b96'; g.fillText(z, 3, py - 3);
     }
     return t;
   }
 });
-new Grid({ tileSize: 256 }).addTo(map);
+new Grid({ tileSize: 256, pane: 'grid' }).addTo(map);
 
 map.on('mousemove', e => {
   document.getElementById('coords').textContent = `X: ${Math.round(e.latlng.lng)}  Z: ${Math.round(-e.latlng.lat)}`;
@@ -106,6 +105,44 @@ map.on('mousemove', e => {
 const markers = {};
 let dim = 'minecraft:overworld', players = [];
 const status = document.getElementById('status'), list = document.getElementById('list');
+
+// ===== TEREN: dlaždice 128x128 bloků z tabulky terrain_tiles =====
+const TILE = 128, tiles = {};
+let tilesSince = null, terrainBusy = false, centered = false;
+const tileBounds = (rx, rz) => [ll(rx * TILE, (rz + 1) * TILE), ll((rx + 1) * TILE, rz * TILE)];
+
+function showTerrain() {
+  for (const t of Object.values(tiles)) {
+    const on = t.dim === dim;
+    if (on && !map.hasLayer(t.layer)) t.layer.addTo(map);
+    if (!on && map.hasLayer(t.layer)) map.removeLayer(t.layer);
+  }
+}
+
+async function refreshTerrain() {
+  if (terrainBusy) return; terrainBusy = true;
+  try {
+    for (;;) {
+      let url = `${CONFIG.SUPABASE_URL}/rest/v1/terrain_tiles?select=id,dim,rx,rz,png,updated_at&order=updated_at.asc&limit=100`;
+      if (tilesSince) url += `&updated_at=gt.${encodeURIComponent(tilesSince)}`;
+      const res = await fetch(url, { headers: { apikey: CONFIG.SUPABASE_KEY }, cache: 'no-store' });
+      if (!res.ok) return;
+      const rows = await res.json();
+      for (const r of rows) {
+        const src = 'data:image/png;base64,' + r.png, old = tiles[r.id];
+        if (old) old.layer.setUrl(src);
+        else {
+          const layer = L.imageOverlay(src, tileBounds(r.rx, r.rz), { interactive: false });
+          tiles[r.id] = { dim: r.dim, layer };
+          if (r.dim === dim) layer.addTo(map);
+        }
+        tilesSince = r.updated_at;
+      }
+      if (rows.length < 100) return;
+    }
+  } catch (e) { /* teren je nepovinný, stránka běží dál */ }
+  finally { terrainBusy = false; }
+}
 
 const avatar = n => `https://mc-heads.net/avatar/${encodeURIComponent(n)}/48`;
 
@@ -142,19 +179,27 @@ async function refresh() {
       players = row.data; status.textContent = `Online: ${players.length}`; status.className = 'ok';
     }
     render();
+    if (!centered && players.length) { // jednou přiblíž na prvního hráče
+      centered = true; const p = players[0];
+      if (p.dim !== dim) setDim(p.dim);
+      map.setView(ll(p.x, p.z), 1);
+    }
   } catch (e) {
     status.textContent = 'Data se nepodařilo načíst'; status.className = '';
   }
 }
 
+function setDim(d) {
+  dim = d;
+  document.querySelectorAll('#tabs button').forEach(x => x.setAttribute('aria-pressed', x.dataset.dim === d));
+  showTerrain(); render();
+}
 document.getElementById('tabs').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b) return;
-  dim = b.dataset.dim;
-  document.querySelectorAll('#tabs button').forEach(x => x.setAttribute('aria-pressed', x === b));
-  render();
+  const b = e.target.closest('button'); if (b) setDim(b.dataset.dim);
 });
 
 refresh(); setInterval(refresh, CONFIG.REFRESH_MS);
+refreshTerrain(); setInterval(refreshTerrain, CONFIG.REFRESH_MS);
 </script>
 </body>
 </html>
