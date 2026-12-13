@@ -60,7 +60,7 @@ const CONFIG = {
   // Z Supabase: Project Settings -> API (Project URL) a API Keys (Publishable key)
   SUPABASE_URL: 'https://ptiefbhybrlqrirddqdr.supabase.co',
   SUPABASE_KEY: 'sb_publishable_5T_aORygDZCPW80ZpX7VIw_pWnZHaZ8',
-  REFRESH_MS: 2000,
+  REFRESH_MS: 1000,
   STALE_SECONDS: 30, // starsi data = server je offline
   // Volitelně: obrázek mapy světa (např. render z uNmINeD). Souřadnice rohů v blocích.
   MAP_IMAGE: null // např. { url: 'world.png', x1: -2000, z1: -2000, x2: 2000, z2: 2000 }
@@ -166,13 +166,16 @@ function render() {
   }
 }
 
+let lastStamp = null, lastChange = -1e9;
 async function refresh() {
   try {
     const url = `${CONFIG.SUPABASE_URL}/rest/v1/players_state?id=eq.1&select=data,updated_at`;
     const res = await fetch(url, { headers: { apikey: CONFIG.SUPABASE_KEY }, cache: 'no-store' });
     if (!res.ok) throw new Error(res.status);
     const row = (await res.json())[0];
-    const age = (Date.now() - Date.parse(row.updated_at)) / 1000;
+    // Nezávisí na hodinách počítače: online = hodnota updated_at se průběžně mění
+    if (row.updated_at !== lastStamp) { lastChange = lastStamp === null ? -1e9 : performance.now(); lastStamp = row.updated_at; }
+    const age = (performance.now() - lastChange) / 1000;
     if (age > CONFIG.STALE_SECONDS) {
       players = []; status.textContent = 'Minecraft server je offline'; status.className = '';
     } else {
